@@ -1,4 +1,4 @@
-import { nextTick, onMounted, ref, watch } from 'vue';
+import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import DOMPurify from 'dompurify';
 import { marked } from 'marked';
 
@@ -16,6 +16,16 @@ export const ChatBox = {
         const message = ref('');
         const messages = ref([]);
         const messageContainer = ref(null);
+        const inFlight = new Set();
+
+        function onComponentUnmounted() {
+            for (const inFlightController of inFlight) {
+                inFlightController.abort();
+            }
+            inFlight.clear();
+        }
+
+        onUnmounted(onComponentUnmounted);
 
         function save() {
             localStorage.setItem(storageKey, JSON.stringify(messages.value));
@@ -35,6 +45,12 @@ export const ChatBox = {
                 return;
             }
 
+            // Every in-flight send gets its own AbortController so that
+            // navigating away cancels the request instead of completing it
+            // after the component is gone.
+            const controller = new AbortController();
+            inFlight.add(controller);
+
             messages.value.push({
                 author: 'user',
                 content: query
@@ -44,19 +60,30 @@ export const ChatBox = {
 
             const errorContext = clearError();
             try {
-                const answer = await request('/api/genai/chatclient', jsonRequest('POST', query));
+                const answer = await request('/api/genai/chatclient', {
+                    ...jsonRequest('POST', query),
+                    signal: controller.signal
+                });
                 messages.value.push({
                     author: 'bot',
                     content: answer
                 });
             } catch (error) {
+                if (controller.signal.aborted) {
+                    // Cancelled on unmount: do not report or render a reply.
+                    return;
+                }
                 reportError(error, errorContext);
                 messages.value.push({
                     author: 'bot',
                     content: 'Chat is currently unavailable'
                 });
+            } finally {
+                inFlight.delete(controller);
+                if (!controller.signal.aborted) {
+                    scrollToBottom();
+                }
             }
-            scrollToBottom();
         }
 
         onMounted(() => {
